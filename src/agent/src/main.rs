@@ -142,6 +142,8 @@ struct AgentOpts {
 #[derive(Parser)]
 enum SubCommand {
     Init {},
+    #[clap(hide = true)]
+    SharedUserns {},
 }
 
 #[instrument]
@@ -337,10 +339,17 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         exit(0);
     }
 
-    if let Some(SubCommand::Init {}) = args.subcmd {
-        reset_sigpipe();
-        rustjail::container::init_child();
-        exit(0);
+    match args.subcmd {
+        Some(SubCommand::Init {}) => {
+            reset_sigpipe();
+            rustjail::container::init_child();
+            exit(0);
+        }
+        Some(SubCommand::SharedUserns {}) => {
+            namespace::shared_userns_helper()?;
+            return Ok(());
+        }
+        None => {}
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()

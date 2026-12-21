@@ -311,7 +311,7 @@ pub fn init_rootfs(
                 }
             }
 
-            mount_from(cfd_log, m, rootfs, flags, &data, label)?;
+            mount_from(cfd_log, m, rootfs, flags, &data, label, bind_device)?;
             // bind mount won't change mount options, we need remount to make mount options
             // effective.
             // first check that we have non-default options required before attempting a
@@ -413,7 +413,7 @@ fn mount_cgroups_v2(cfd_log: RawFd, m: &Mount, rootfs: &str, flags: MsFlags) -> 
 
     let mount_flags: MsFlags = flags;
 
-    mount_from(cfd_log, &bm, rootfs, mount_flags, "", "")?;
+    mount_from(cfd_log, &bm, rootfs, mount_flags, "", "", false)?;
 
     unistd::chdir(&olddir)?;
 
@@ -463,7 +463,7 @@ fn mount_cgroups(
     ctm.set_destination(m.destination().clone());
 
     let cflags = MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
-    mount_from(cfd_log, &ctm, rootfs, cflags, "", "")?;
+    mount_from(cfd_log, &ctm, rootfs, cflags, "", "", false)?;
     let olddir = unistd::getcwd()?;
 
     unistd::chdir(rootfs)?;
@@ -510,7 +510,7 @@ fn mount_cgroups(
         if key.contains("systemd") {
             mount_flags &= !MsFlags::MS_RDONLY;
         }
-        mount_from(cfd_log, &bm, rootfs, mount_flags, "", "")?;
+        mount_from(cfd_log, &bm, rootfs, mount_flags, "", "", false)?;
 
         if key != base {
             let src = format!("{}/{}", mount_dest, key);
@@ -796,6 +796,7 @@ fn mount_from(
     flags: MsFlags,
     data: &str,
     label: &str,
+    bind_device: bool,
 ) -> Result<()> {
     let mut d = String::from(data);
     let mount_dest = m.destination().display().to_string();
@@ -887,14 +888,45 @@ fn mount_from(
         }
     }
 
-    mount(
+    if let Err(err) = mount(
         Some(src.as_str()),
         dest.as_str(),
         Some(mount_typ.as_str()),
         flags,
         Some(d.as_str()).filter(|s| !s.is_empty()),
-    )
-    .inspect_err(|e| log_child!(cfd_log, "mount error: {:?}", e))?;
+    ) {
+        if bind_device
+            && mount_typ == "sysfs"
+            && flags.contains(MsFlags::MS_RDONLY)
+            && err == Errno::EPERM
+        {
+            // Do not carry the guest's cgroup submount into the container.
+            let source = std::env::var(crate::container::SYSFS_SOURCE)
+                .context("missing prepared guest sysfs mount")?;
+            mount(
+                Some(source.as_str()),
+                dest.as_str(),
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            )?;
+            mount(
+                None::<&str>,
+                dest.as_str(),
+                None::<&str>,
+                MsFlags::MS_BIND
+                    | MsFlags::MS_REMOUNT
+                    | MsFlags::MS_RDONLY
+                    | MsFlags::MS_NOSUID
+                    | MsFlags::MS_NODEV
+                    | MsFlags::MS_NOEXEC,
+                None::<&str>,
+            )?;
+            return Ok(());
+        }
+        log_child!(cfd_log, "mount error: {:?}", err);
+        return Err(err.into());
+    }
 
     if !label.is_empty() && selinux::is_enabled()? && use_xattr {
         xattr::set(dest.as_str(), "security.selinux", label.as_bytes())?;
@@ -1738,6 +1770,7 @@ mod tests {
                 d.flags,
                 "",
                 "",
+                false,
             );
 
             let msg = format!("{}: result: {:?}", msg, result);

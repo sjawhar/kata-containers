@@ -84,6 +84,8 @@ const FIFO_FD: &str = "FIFO_FD";
 const HOME_ENV_KEY: &str = "HOME";
 const PIDNS_FD: &str = "PIDNS_FD";
 const PIDNS_ENABLED: &str = "PIDNS_ENABLED";
+const SHARED_USERNS: &str = "SHARED_USERNS";
+pub(crate) const SYSFS_SOURCE: &str = "KATA_SYSFS_SOURCE";
 
 #[derive(Debug)]
 pub struct ContainerStatus {
@@ -351,6 +353,112 @@ pub fn init_child() {
     }
 }
 
+fn set_process_limits(p: &oci::Process, cfd_log: RawFd) -> Result<()> {
+    if let Some(oom_score) = p.oom_score_adj() {
+        log_child!(cfd_log, "write oom score {}", oom_score);
+        fs::write("/proc/self/oom_score_adj", oom_score.to_string())?;
+    }
+    for rl in p.rlimits().as_deref().unwrap_or_default() {
+        log_child!(cfd_log, "set resource limit: {:?}", rl);
+        setrlimit(
+            Resource::from_str(&rl.typ().to_string())?,
+            Rlim::from_raw(rl.soft()),
+            Rlim::from_raw(rl.hard()),
+        )?;
+    }
+    Ok(())
+}
+
+// A pod's IPC and UTS namespaces are owned by its user namespace. Enter them
+// before creating the PID namespace so proc and mqueue use the right owner.
+fn join_shared_userns_early(
+    crfd: RawFd,
+    cfd_log: RawFd,
+    init: bool,
+) -> Result<(oci::Spec, oci::Process, bool)> {
+    let spec: oci::Spec = serde_json::from_slice(&read_sync(crfd)?)?;
+    let child_process: oci::Process = serde_json::from_slice(&read_sync(crfd)?)?;
+    let process = spec
+        .process()
+        .as_ref()
+        .ok_or_else(|| anyhow!("missing process"))?;
+    let linux = spec.linux().as_ref().ok_or_else(|| anyhow!(MissingLinux))?;
+    let namespaces = get_namespaces(linux);
+    set_process_limits(process, cfd_log)?;
+    let container_uid = child_process.user().uid();
+    let guest_uid = linux
+        .uid_mappings()
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find_map(|mapping| {
+            let offset = container_uid.checked_sub(mapping.container_id())?;
+            if offset < mapping.size() {
+                mapping.host_id().checked_add(offset)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| anyhow!("process UID {container_uid} is not mapped"))?;
+    set_stdio_permissions(Uid::from_raw(guest_uid))?;
+
+    let fresh_mount = namespaces.iter().any(|ns| {
+        ns.typ() == oci::LinuxNamespaceType::Mount
+            && ns
+                .path()
+                .as_ref()
+                .is_none_or(|path| path.as_os_str().is_empty())
+    });
+    let has_network = namespaces
+        .iter()
+        .any(|ns| ns.typ() == oci::LinuxNamespaceType::Network);
+    let early_network_sysctls = init && fresh_mount && !has_network;
+    if early_network_sysctls {
+        let sysctls: HashMap<String, String> = linux
+            .sysctl()
+            .as_ref()
+            .into_iter()
+            .flat_map(|values| values.iter())
+            .filter(|(key, _)| key.starts_with("net."))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        set_sysctls(&sysctls)?;
+    }
+
+    let mut user = None;
+    let mut shared = Vec::new();
+    for ns in &namespaces {
+        let Some(path) = ns
+            .path()
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
+        else {
+            continue;
+        };
+        match ns.typ() {
+            oci::LinuxNamespaceType::User => user = Some(fs::File::open(path)?),
+            oci::LinuxNamespaceType::Ipc => {
+                shared.push((CloneFlags::CLONE_NEWIPC, fs::File::open(path)?))
+            }
+            oci::LinuxNamespaceType::Uts => {
+                shared.push((CloneFlags::CLONE_NEWUTS, fs::File::open(path)?))
+            }
+            _ => {}
+        }
+    }
+    let user = user.ok_or_else(|| anyhow!("shared user namespace path is missing"))?;
+    capctl::prctl::set_dumpable(false).map_err(|e| anyhow!(e))?;
+    if user.metadata()?.ino() != fs::metadata("/proc/self/ns/user")?.ino() {
+        sched::setns(&user, CloneFlags::CLONE_NEWUSER).context("join shared user namespace")?;
+    }
+    setid(Uid::from_raw(0), Gid::from_raw(0))?;
+    capctl::prctl::set_dumpable(false).map_err(|e| anyhow!(e))?;
+    for (kind, fd) in shared {
+        sched::setns(&fd, kind).context("join shared IPC or UTS namespace")?;
+    }
+    Ok((spec, child_process, early_network_sysctls))
+}
+
 fn do_init_child(cwfd: RawFd) -> Result<()> {
     lazy_static::initialize(&NAMESPACES);
     lazy_static::initialize(&DEFAULT_DEVICES);
@@ -360,6 +468,15 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     let no_pivot = std::env::var(NO_PIVOT)?.eq(format!("{}", true).as_str());
     let crfd = std::env::var(CRFD_FD)?.parse::<i32>().unwrap();
     let cfd_log = std::env::var(CLOG_FD)?.parse::<i32>().unwrap();
+
+    let shared_userns = std::env::var(SHARED_USERNS).is_ok_and(|value| value == "true");
+    let (early_process, early_network_sysctls) = if shared_userns {
+        let (spec, process, applied) = join_shared_userns_early(crfd, cfd_log, init)?;
+        write_sync(cwfd, SYNC_SUCCESS, "")?;
+        (Some((spec, process)), applied)
+    } else {
+        (None, false)
+    };
 
     if std::env::var(PIDNS_ENABLED)?.eq(format!("{}", true).as_str()) {
         // get the pidns fd from parent, if parent had passed the pidns fd,
@@ -400,17 +517,19 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
         }
     }
     log_child!(cfd_log, "child process start run");
-    let buf = read_sync(crfd)?;
-    let spec_str = std::str::from_utf8(&buf)?;
-    let spec: oci::Spec = serde_json::from_str(spec_str)?;
-    log_child!(cfd_log, "notify parent to send oci process");
-    write_sync(cwfd, SYNC_SUCCESS, "")?;
-
-    let buf = read_sync(crfd)?;
-    let process_str = std::str::from_utf8(&buf)?;
-    let oci_process: oci::Process = serde_json::from_str(process_str)?;
-    log_child!(cfd_log, "notify parent to send oci state");
-    write_sync(cwfd, SYNC_SUCCESS, "")?;
+    let (spec, oci_process) = if let Some(early_process) = early_process {
+        early_process
+    } else {
+        let buf = read_sync(crfd)?;
+        let spec: oci::Spec = serde_json::from_slice(&buf)?;
+        log_child!(cfd_log, "notify parent to send oci process");
+        write_sync(cwfd, SYNC_SUCCESS, "")?;
+        let buf = read_sync(crfd)?;
+        let process: oci::Process = serde_json::from_slice(&buf)?;
+        log_child!(cfd_log, "notify parent to send oci state");
+        write_sync(cwfd, SYNC_SUCCESS, "")?;
+        (spec, process)
+    };
 
     let buf = read_sync(crfd)?;
     let state_str = std::str::from_utf8(&buf)?;
@@ -453,6 +572,13 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
                 to_new.set(*s, true);
             }
         } else {
+            if shared_userns
+                && (*s == CloneFlags::CLONE_NEWUSER
+                    || *s == CloneFlags::CLONE_NEWIPC
+                    || *s == CloneFlags::CLONE_NEWUTS)
+            {
+                continue;
+            }
             let fd = fcntl::open(ns.path().as_ref().unwrap(), OFlag::O_CLOEXEC, Mode::empty())
                 .inspect_err(|e| {
                     log_child!(
@@ -474,24 +600,8 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
         userns = true;
     }
 
-    if p.oom_score_adj().is_some() {
-        log_child!(cfd_log, "write oom score {}", p.oom_score_adj().unwrap());
-        fs::write(
-            "/proc/self/oom_score_adj",
-            p.oom_score_adj().unwrap().to_string().as_bytes(),
-        )?;
-    }
-
-    // set rlimit
-    let default_rlimits = Vec::new();
-    let process_rlimits = p.rlimits().as_ref().unwrap_or(&default_rlimits);
-    for rl in process_rlimits.iter() {
-        log_child!(cfd_log, "set resource limit: {:?}", rl);
-        setrlimit(
-            Resource::from_str(&rl.typ().to_string())?,
-            Rlim::from_raw(rl.soft()),
-            Rlim::from_raw(rl.hard()),
-        )?;
+    if !shared_userns {
+        set_process_limits(p, cfd_log)?;
     }
 
     //
@@ -529,7 +639,7 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     }
 
     let mut mount_fd: Option<OwnedFd> = None;
-    let mut bind_device = false;
+    let mut bind_device = shared_userns;
     for (s, fd) in to_join {
         if s == CloneFlags::CLONE_NEWNS {
             mount_fd = Some(fd);
@@ -645,8 +755,11 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
             mount::pivot_rootfs(rootfs)?;
         }
 
-        // setup sysctl
-        set_sysctls(&linux.sysctl().clone().unwrap_or_default())?;
+        let mut sysctls = linux.sysctl().clone().unwrap_or_default();
+        if early_network_sysctls {
+            sysctls.retain(|key, _| !key.starts_with("net."));
+        }
+        set_sysctls(&sysctls)?;
         unistd::chdir("/")?;
     }
 
@@ -669,18 +782,17 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
 
     // only change stdio devices owner when user
     // isn't root.
-    if !uid.is_root() {
+    if !uid.is_root() && !shared_userns {
         set_stdio_permissions(uid)?;
     }
-
-    setid(uid, gid)?;
-
-    if let Some(additional_gids) = guser.additional_gids() {
-        let gids: Vec<Gid> = additional_gids
+    if shared_userns {
+        let gids: Vec<Gid> = guser
+            .additional_gids()
+            .as_deref()
+            .unwrap_or_default()
             .iter()
             .map(|gid| Gid::from_raw(*gid))
             .collect();
-
         unistd::setgroups(&gids).inspect_err(|e| {
             let _ = write_sync(
                 cwfd,
@@ -688,6 +800,24 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
                 format!("setgroups failed: {e:?}").as_str(),
             );
         })?;
+    }
+
+    setid(uid, gid)?;
+
+    if !shared_userns {
+        if let Some(additional_gids) = guser.additional_gids() {
+            let gids: Vec<Gid> = additional_gids
+                .iter()
+                .map(|gid| Gid::from_raw(*gid))
+                .collect();
+            unistd::setgroups(&gids).inspect_err(|e| {
+                let _ = write_sync(
+                    cwfd,
+                    SYNC_FAILED,
+                    format!("setgroups failed: {e:?}").as_str(),
+                );
+            })?;
+        }
     }
 
     // NoNewPrivileges
@@ -1157,6 +1287,46 @@ impl BaseContainer for LinuxContainer {
             }
         }
 
+        let userns_path = linux
+            .namespaces()
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|ns| {
+                ns.typ() == oci::LinuxNamespaceType::User
+                    && ns
+                        .path()
+                        .as_ref()
+                        .is_some_and(|path| !path.as_os_str().is_empty())
+            })
+            .and_then(|ns| ns.path().as_ref());
+        let shared_userns = userns_path.is_some();
+        let needs_sysfs = shared_userns
+            && p.init
+            && spec
+                .mounts()
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|mount| {
+                    mount.typ().as_deref() == Some("sysfs")
+                        && mount
+                            .options()
+                            .as_deref()
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|option| option == "ro")
+                });
+        let clean_sysfs = if needs_sysfs {
+            let parent = userns_path
+                .unwrap()
+                .parent()
+                .ok_or_else(|| anyhow!("shared user namespace has no parent directory"))?;
+            Some(parent.join("user-sysfs"))
+        } else {
+            None
+        };
+
         let pidns = get_pid_namespace(&self.logger, linux)?;
         if !pidns.enabled {
             return Err(anyhow!("cannot find the pid ns"));
@@ -1179,7 +1349,11 @@ impl BaseContainer for LinuxContainer {
             .env(CRFD_FD, format!("{}", crfd.as_fd().as_raw_fd()))
             .env(CWFD_FD, format!("{}", cwfd.as_fd().as_raw_fd()))
             .env(CLOG_FD, format!("{}", cfd_log.as_fd().as_raw_fd()))
-            .env(PIDNS_ENABLED, format!("{}", pidns.enabled));
+            .env(PIDNS_ENABLED, format!("{}", pidns.enabled))
+            .env(SHARED_USERNS, format!("{shared_userns}"));
+        if let Some(clean_sysfs) = clean_sysfs.as_ref() {
+            child = child.env(SYSFS_SOURCE, clean_sysfs);
+        }
 
         if p.init {
             child = child.env(FIFO_FD, format!("{fifofd}"));
@@ -1195,6 +1369,12 @@ impl BaseContainer for LinuxContainer {
         drop(crfd);
         drop(cwfd);
         drop(cfd_log);
+
+        if shared_userns {
+            write_async(&mut pipe_w, SYNC_DATA, &serde_json::to_string(spec)?).await?;
+            write_async(&mut pipe_w, SYNC_DATA, &serde_json::to_string(&p.oci)?).await?;
+            read_async(&mut pipe_r).await?;
+        }
 
         // get container process's pid
         let pid_buf = read_async(&mut pipe_r).await?;
@@ -1229,6 +1409,7 @@ impl BaseContainer for LinuxContainer {
             &p,
             self.cgroup_manager.as_ref(),
             self.config.use_systemd_cgroup,
+            shared_userns,
             &st,
             &mut pipe_w,
             &mut pipe_r,
@@ -1584,6 +1765,7 @@ async fn join_namespaces(
     p: &Process,
     cm: &(dyn Manager + Send + Sync),
     use_systemd_cgroup: bool,
+    shared_userns: bool,
     st: &OCIState,
     pipe_w: &mut PipeStream,
     pipe_r: &mut PipeStream,
@@ -1598,19 +1780,18 @@ async fn join_namespaces(
 
     let userns = is_userns_enabled(linux);
 
-    info!(logger, "try to send spec from parent to child");
-    let spec_str = serde_json::to_string(spec)?;
-    write_async(pipe_w, SYNC_DATA, spec_str.as_str()).await?;
-
-    info!(logger, "wait child received oci spec");
-    read_async(pipe_r).await?;
-
-    info!(logger, "send oci process from parent to child");
-    let process_str = serde_json::to_string(&p.oci)?;
-    write_async(pipe_w, SYNC_DATA, process_str.as_str()).await?;
-
-    info!(logger, "wait child received oci process");
-    read_async(pipe_r).await?;
+    if !shared_userns {
+        info!(logger, "try to send spec from parent to child");
+        let spec_str = serde_json::to_string(spec)?;
+        write_async(pipe_w, SYNC_DATA, spec_str.as_str()).await?;
+        info!(logger, "wait child received oci spec");
+        read_async(pipe_r).await?;
+        info!(logger, "send oci process from parent to child");
+        let process_str = serde_json::to_string(&p.oci)?;
+        write_async(pipe_w, SYNC_DATA, process_str.as_str()).await?;
+        info!(logger, "wait child received oci process");
+        read_async(pipe_r).await?;
+    }
 
     info!(logger, "try to send state from parent to child");
     let state_str = serde_json::to_string(st)?;

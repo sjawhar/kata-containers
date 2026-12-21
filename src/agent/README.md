@@ -103,6 +103,25 @@ these custom assets to allow you to test your changes.
 For details of tracing the operation of the agent, see the
 [tracing documentation](/docs/tracing.md).
 
+## Sandbox user namespaces
+
+Containers that request a new user namespace share one user namespace and its
+IPC and UTS namespaces for the sandbox. Their UID and GID mappings must match.
+Other containers keep the existing shared IPC and UTS namespaces.
+
+The agent enters the shared user namespace before it creates a PID namespace.
+It applies guest-network sysctls, process limits, and stdio ownership before
+entering it. A read-only sysfs mount that the guest network namespace
+prevents is replaced by a non-recursive, read-only bind of the guest's `/sys`.
+The guest's cgroup submount is not included.
+
+Cgroup operations remain in the agent. User-namespace containers bind device
+nodes from the guest's `/dev`, so requested devices must exist there. Rootfs
+and volume paths must be accessible through the supplied ID mappings. Masked
+and read-only paths and capabilities use the normal container setup. For these
+containers, the agent sets supplementary groups before dropping the process
+UID; an absent group list clears groups inherited from the guest.
+
 ## Run the agent stand alone
 
 Although the agent is designed to run in a VM environment, for development and

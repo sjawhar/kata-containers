@@ -40,7 +40,7 @@ use tracing::instrument;
 
 use crate::linux_abi::*;
 use crate::mount::{get_mount_fs_type, TYPE_ROOTFS};
-use crate::namespace::Namespace;
+use crate::namespace::{Namespace, SharedUserNamespace};
 use crate::netlink::Handle;
 use crate::network::Network;
 use crate::pci;
@@ -126,6 +126,7 @@ pub struct Sandbox {
     pub uevent_watchers: Vec<Option<UeventWatcher>>,
     pub shared_utsns: Namespace,
     pub shared_ipcns: Namespace,
+    pub shared_userns: Option<SharedUserNamespace>,
     pub sandbox_pidns: Option<Namespace>,
     pub storages: HashMap<String, StorageState>,
     pub running: bool,
@@ -161,6 +162,7 @@ impl Sandbox {
             uevent_watchers: Vec::new(),
             shared_utsns: Namespace::new(&logger),
             shared_ipcns: Namespace::new(&logger),
+            shared_userns: None,
             sandbox_pidns: None,
             storages: HashMap::new(),
             running: false,
@@ -265,6 +267,46 @@ impl Sandbox {
         Ok(true)
     }
 
+    pub fn prepare_shared_userns(&mut self, spec: &oci::Spec) -> Result<()> {
+        let Some(linux) = spec.linux().as_ref() else {
+            return Ok(());
+        };
+        let needs_userns = linux
+            .namespaces()
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|ns| {
+                ns.typ() == oci::LinuxNamespaceType::User
+                    && ns
+                        .path()
+                        .as_ref()
+                        .is_none_or(|path| path.as_os_str().is_empty())
+            });
+        if !needs_userns {
+            return Ok(());
+        }
+        let uids = linux.uid_mappings().as_deref().unwrap_or_default();
+        let gids = linux.gid_mappings().as_deref().unwrap_or_default();
+        if let Some(shared) = self.shared_userns.as_ref() {
+            shared.check_mappings(uids, gids)?;
+        } else {
+            self.shared_userns = Some(SharedUserNamespace::setup(&self.hostname, uids, gids)?);
+        }
+        // In a user namespace a container gets the guest's own device node,
+        // bind-mounted, and the guest has no udev to open up its mode. Give
+        // the node the mode the spec asks for, as udev rules do on a host.
+        for dev in linux.devices().as_deref().unwrap_or_default() {
+            let Some(mode) = dev.file_mode() else {
+                continue;
+            };
+            let path = dev.path();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))
+                .with_context(|| format!("setting the mode of device {}", path.display()))?;
+        }
+        Ok(())
+    }
+
     #[instrument]
     pub fn update_shared_pidns(&mut self, c: &LinuxContainer) -> Result<()> {
         // Populate the shared pid path only if this is an infra container and
@@ -341,6 +383,10 @@ impl Sandbox {
     pub async fn destroy(&mut self) -> Result<()> {
         for ctr in self.containers.values_mut() {
             ctr.destroy().await?;
+        }
+        if let Some(shared) = self.shared_userns.as_ref() {
+            shared.cleanup()?;
+            self.shared_userns = None;
         }
         Ok(())
     }

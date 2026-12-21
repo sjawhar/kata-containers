@@ -285,6 +285,8 @@ impl AgentService {
             }
         };
 
+        self.sandbox.lock().await.prepare_shared_userns(&oci)?;
+
         let container_name = k8s::container_name(&oci);
         let is_pod_sandbox = k8s::container_type(&oci).is_pod_sandbox();
 
@@ -2135,10 +2137,40 @@ fn update_container_namespaces(
         .as_mut()
         .ok_or_else(|| anyhow!(ERR_NO_LINUX_FIELD))?;
 
+    let shared_userns = if linux
+        .namespaces()
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|ns| {
+            ns.typ() == oci::LinuxNamespaceType::User
+                && ns
+                    .path()
+                    .as_ref()
+                    .is_none_or(|path| path.as_os_str().is_empty())
+        }) {
+        Some(
+            sandbox
+                .shared_userns
+                .as_ref()
+                .ok_or_else(|| anyhow!("sandbox user namespace is missing"))?,
+        )
+    } else {
+        None
+    };
+
     if let Some(namespaces) = linux.namespaces_mut() {
         for namespace in namespaces.iter_mut() {
+            if namespace.typ() == oci::LinuxNamespaceType::User {
+                if let Some(shared) = shared_userns {
+                    namespace.set_path(Some(PathBuf::from(&shared.user_path)));
+                }
+                continue;
+            }
             if namespace.typ().to_string() == NSTYPEIPC {
-                namespace.set_path(if !sandbox.shared_ipcns.path.is_empty() {
+                namespace.set_path(if let Some(shared) = shared_userns {
+                    Some(PathBuf::from(&shared.ipc_path))
+                } else if !sandbox.shared_ipcns.path.is_empty() {
                     Some(PathBuf::from(&sandbox.shared_ipcns.path))
                 } else {
                     None
@@ -2146,7 +2178,9 @@ fn update_container_namespaces(
                 continue;
             }
             if namespace.typ().to_string() == NSTYPEUTS {
-                namespace.set_path(if !sandbox.shared_utsns.path.is_empty() {
+                namespace.set_path(if let Some(shared) = shared_userns {
+                    Some(PathBuf::from(&shared.uts_path))
+                } else if !sandbox.shared_utsns.path.is_empty() {
                     Some(PathBuf::from(&sandbox.shared_utsns.path))
                 } else {
                     None

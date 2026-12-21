@@ -3,15 +3,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use anyhow::{anyhow, Result};
-use nix::mount::MsFlags;
+use anyhow::{anyhow, Context, Result};
+use nix::mount::{self, MntFlags, MsFlags};
 use nix::sched::{unshare, CloneFlags};
-use nix::unistd::{getpid, gettid};
+use nix::unistd::{getpid, gettid, setresgid, setresuid, Gid, Uid};
+use oci_spec::runtime::LinuxIdMapping;
 use slog::Logger;
 use std::fmt;
-use std::fs;
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use tracing::instrument;
 
 use crate::mount::baremount;
@@ -143,6 +145,196 @@ impl Namespace {
 
         Ok(self)
     }
+}
+
+type IdMap = Vec<(u32, u32, u32)>;
+
+fn normalize_mappings(mappings: &[LinuxIdMapping]) -> IdMap {
+    let mut result: IdMap = mappings
+        .iter()
+        .filter(|mapping| mapping.size() != 0)
+        .map(|mapping| (mapping.container_id(), mapping.host_id(), mapping.size()))
+        .collect();
+    result.sort_unstable();
+    result
+}
+
+fn write_mappings(pid: u32, kind: &str, mappings: &IdMap) -> Result<()> {
+    let data: String = mappings
+        .iter()
+        .map(|(container, host, size)| format!("{container} {host} {size}\n"))
+        .collect();
+    fs::write(format!("/proc/{pid}/{kind}_map"), data)
+        .with_context(|| format!("write sandbox {kind} mapping"))
+}
+
+fn expect_helper_message(reader: &mut impl BufRead, expected: &str) -> Result<()> {
+    let mut message = String::new();
+    reader.read_line(&mut message)?;
+    if message.trim_end() != expected {
+        return Err(anyhow!(
+            "sandbox user namespace helper failed at {expected}: {message:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct SharedUserNamespace {
+    pub user_path: String,
+    pub ipc_path: String,
+    pub uts_path: String,
+    pub sysfs_path: String,
+    uid_mappings: IdMap,
+    gid_mappings: IdMap,
+}
+
+impl SharedUserNamespace {
+    pub fn setup(hostname: &str, uids: &[LinuxIdMapping], gids: &[LinuxIdMapping]) -> Result<Self> {
+        let uid_mappings = normalize_mappings(uids);
+        let gid_mappings = normalize_mappings(gids);
+        if !uid_mappings.iter().any(|m| m.0 == 0) || !gid_mappings.iter().any(|m| m.0 == 0) {
+            return Err(anyhow!(
+                "sandbox user namespace mappings must include UID and GID 0"
+            ));
+        }
+
+        // Re-exec before unshare: the agent's Tokio runtime is multithreaded.
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("shared-userns")
+            .env("KATA_SHARED_USERNS_HOSTNAME", hostname)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("start sandbox user namespace helper")?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("missing helper stdin"))?;
+        let mut stdout = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow!("missing helper stdout"))?,
+        );
+        let mut created = Vec::<PathBuf>::new();
+        let mut mounted = Vec::<PathBuf>::new();
+        let mut sysfs_dir = None;
+        let result = (|| -> Result<Self> {
+            expect_helper_message(&mut stdout, "userns")?;
+            write_mappings(child.id(), "uid", &uid_mappings)?;
+            write_mappings(child.id(), "gid", &gid_mappings)?;
+            stdin.write_all(b"mapped\n")?;
+            stdin.flush()?;
+            expect_helper_message(&mut stdout, "namespaces")?;
+
+            fs::create_dir_all(PERSISTENT_NS_DIR)?;
+            for (name, kind) in [("user", "user"), ("user-ipc", "ipc"), ("user-uts", "uts")] {
+                let target = Path::new(PERSISTENT_NS_DIR).join(name);
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)?;
+                created.push(target.clone());
+                let source = PathBuf::from(format!("/proc/{}/ns/{kind}", child.id()));
+                mount::mount(
+                    Some(source.as_path()),
+                    target.as_path(),
+                    None::<&str>,
+                    MsFlags::MS_BIND,
+                    None::<&str>,
+                )
+                .with_context(|| format!("persist sandbox {kind} namespace"))?;
+                mounted.push(target);
+            }
+            let sysfs = Path::new(PERSISTENT_NS_DIR).join("user-sysfs");
+            fs::create_dir(&sysfs)?;
+            sysfs_dir = Some(sysfs.clone());
+            mount::mount(
+                Some("/sys"),
+                sysfs.as_path(),
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .context("bind sandbox sysfs")?;
+            mounted.push(sysfs.clone());
+            mount::mount(
+                None::<&str>,
+                sysfs.as_path(),
+                None::<&str>,
+                MsFlags::MS_BIND
+                    | MsFlags::MS_REMOUNT
+                    | MsFlags::MS_RDONLY
+                    | MsFlags::MS_NOSUID
+                    | MsFlags::MS_NODEV
+                    | MsFlags::MS_NOEXEC,
+                None::<&str>,
+            )
+            .context("make sandbox sysfs read-only")?;
+            stdin.write_all(b"mounted\n")?;
+            stdin.flush()?;
+            Ok(Self {
+                user_path: format!("{PERSISTENT_NS_DIR}/user"),
+                ipc_path: format!("{PERSISTENT_NS_DIR}/user-ipc"),
+                uts_path: format!("{PERSISTENT_NS_DIR}/user-uts"),
+                sysfs_path: format!("{PERSISTENT_NS_DIR}/user-sysfs"),
+                uid_mappings,
+                gid_mappings,
+            })
+        })();
+        if result.is_err() {
+            for path in mounted.iter().rev() {
+                let _ = mount::umount2(path, MntFlags::MNT_DETACH);
+            }
+            for path in created.iter().rev() {
+                let _ = fs::remove_file(path);
+            }
+            if let Some(path) = sysfs_dir {
+                let _ = fs::remove_dir(path);
+            }
+        }
+        result
+    }
+
+    pub fn check_mappings(&self, uids: &[LinuxIdMapping], gids: &[LinuxIdMapping]) -> Result<()> {
+        if self.uid_mappings != normalize_mappings(uids)
+            || self.gid_mappings != normalize_mappings(gids)
+        {
+            return Err(anyhow!("sandbox user namespace mapping mismatch"));
+        }
+        Ok(())
+    }
+
+    pub fn cleanup(&self) -> Result<()> {
+        mount::umount2(self.sysfs_path.as_str(), MntFlags::MNT_DETACH)?;
+        fs::remove_dir(&self.sysfs_path)?;
+        for path in [&self.uts_path, &self.ipc_path, &self.user_path] {
+            mount::umount2(path.as_str(), MntFlags::MNT_DETACH)?;
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn shared_userns_helper() -> Result<()> {
+    unshare(CloneFlags::CLONE_NEWUSER).context("create sandbox user namespace")?;
+    let mut stdout = std::io::stdout().lock();
+    let mut stdin = std::io::stdin().lock();
+    writeln!(stdout, "userns")?;
+    stdout.flush()?;
+    expect_helper_message(&mut stdin, "mapped")?;
+    setresgid(Gid::from_raw(0), Gid::from_raw(0), Gid::from_raw(0))?;
+    setresuid(Uid::from_raw(0), Uid::from_raw(0), Uid::from_raw(0))?;
+    unshare(CloneFlags::CLONE_NEWIPC | CloneFlags::CLONE_NEWUTS)?;
+    let hostname = std::env::var("KATA_SHARED_USERNS_HOSTNAME")?;
+    if !hostname.is_empty() {
+        nix::unistd::sethostname(hostname)?;
+    }
+    writeln!(stdout, "namespaces")?;
+    stdout.flush()?;
+    expect_helper_message(&mut stdin, "mounted")?;
+    Ok(())
 }
 
 /// Represents the Namespace type.
