@@ -5,6 +5,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::convert::TryFrom;
 use std::fmt::{Debug, Formatter};
 use std::fs;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd};
@@ -22,7 +23,7 @@ use kata_types::mount::StorageDevice;
 use libc::{pid_t, syscall};
 use nix::fcntl::{self, OFlag};
 use nix::sched::{setns, unshare, CloneFlags};
-use nix::sys::stat::Mode;
+use nix::sys::stat::{self, Mode, SFlag};
 use oci::{Hook, Hooks};
 use oci_spec::runtime as oci;
 use protocols::agent::{OnlineCPUMemRequest, SharedMount};
@@ -300,9 +301,7 @@ impl Sandbox {
             let Some(mode) = dev.file_mode() else {
                 continue;
             };
-            let path = dev.path();
-            fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))
-                .with_context(|| format!("setting the mode of device {}", path.display()))?;
+            set_guest_device_mode(dev, mode)?;
         }
         Ok(())
     }
@@ -667,6 +666,68 @@ impl Sandbox {
     }
 }
 
+fn set_guest_device_mode(dev: &oci::LinuxDevice, mode: u32) -> Result<()> {
+    use oci::LinuxDeviceType;
+    use rustix::fs::{openat2, Mode as OpenMode, OFlags, ResolveFlags, CWD};
+
+    let path = dev.path();
+    let expected = || {
+        format!(
+            "device {}: expected {} {}:{}",
+            path.display(),
+            dev.typ().as_str(),
+            dev.major(),
+            dev.minor()
+        )
+    };
+    let kind = match dev.typ() {
+        LinuxDeviceType::B => SFlag::S_IFBLK,
+        LinuxDeviceType::C | LinuxDeviceType::U => SFlag::S_IFCHR,
+        LinuxDeviceType::P => SFlag::S_IFIFO,
+        LinuxDeviceType::A => return Err(anyhow!("{}; found an invalid device type", expected())),
+    };
+    let fd = openat2(
+        CWD,
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OpenMode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .with_context(|| {
+        format!(
+            "{}; could not open a node without following symlinks",
+            expected()
+        )
+    })?;
+    let info =
+        stat::fstat(&fd).with_context(|| format!("{}; could not inspect the node", expected()))?;
+    let actual_kind = SFlag::from_bits_truncate(info.st_mode) & SFlag::S_IFMT;
+    let major = stat::major(info.st_rdev);
+    let minor = stat::minor(info.st_rdev);
+    if actual_kind != kind
+        || u64::try_from(dev.major()).ok() != Some(major)
+        || u64::try_from(dev.minor()).ok() != Some(minor)
+    {
+        return Err(anyhow!(
+            "{}; found {actual_kind:?} {major}:{minor}",
+            expected()
+        ));
+    }
+
+    // O_PATH descriptors cannot be passed to fchmod. The procfs link uses
+    // the pinned inode without resolving the original path or opening the device.
+    fs::set_permissions(
+        format!("/proc/self/fd/{}", fd.as_raw_fd()),
+        fs::Permissions::from_mode(mode & 0o777),
+    )
+    .with_context(|| {
+        format!(
+            "{}; could not set the mode of the verified node",
+            expected()
+        )
+    })
+}
+
 #[instrument]
 fn online_resources(logger: &Logger, path: &str, pattern: &str, num: i32) -> Result<i32> {
     let mut count = 0;
@@ -786,6 +847,73 @@ mod tests {
     }
 
     use serial_test::serial;
+
+    #[rstest::rstest]
+    #[case::leaf_symlink("leaf_symlink", false)]
+    #[case::parent_symlink("parent_symlink", false)]
+    #[case::regular_file("regular_file", false)]
+    #[case::wrong_numbers("wrong_numbers", false)]
+    #[case::wrong_type("wrong_type", false)]
+    #[case::right_device("right_device", true)]
+    fn guest_device_mode(#[case] fixture: &str, #[case] accepted: bool) {
+        skip_if_not_root!();
+
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("devices");
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("node");
+        if fixture == "regular_file" {
+            File::create(&target).unwrap();
+        } else {
+            let minor = if fixture == "wrong_numbers" { 5 } else { 3 };
+            let kind = if fixture == "wrong_type" {
+                nix::sys::stat::SFlag::S_IFBLK
+            } else {
+                nix::sys::stat::SFlag::S_IFCHR
+            };
+            nix::sys::stat::mknod(
+                &target,
+                kind,
+                Mode::S_IRUSR | Mode::S_IWUSR,
+                nix::sys::stat::makedev(1, minor),
+            )
+            .unwrap();
+        }
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let link = tmp.path().join("link");
+        let path = match fixture {
+            "leaf_symlink" => {
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                link
+            }
+            "parent_symlink" => {
+                std::os::unix::fs::symlink(&dir, &link).unwrap();
+                link.join("node")
+            }
+            _ => target.clone(),
+        };
+        let device = oci::LinuxDeviceBuilder::default()
+            .path(&path)
+            .typ(oci::LinuxDeviceType::C)
+            .major(1)
+            .minor(3)
+            .build()
+            .unwrap();
+
+        let result = set_guest_device_mode(&device, 0o660);
+        let actual = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            (result.is_ok(), actual),
+            (accepted, if accepted { 0o660 } else { 0o600 }),
+            "{result:?}"
+        );
+        if let Err(err) = result {
+            let message = format!("{err:#}");
+            assert!(message.contains(path.to_str().unwrap()), "{}", message);
+            assert!(message.contains("1:3"), "{}", message);
+        }
+    }
 
     #[tokio::test]
     #[serial]

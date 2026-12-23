@@ -113,14 +113,16 @@ The agent enters the shared user namespace before it creates a PID namespace.
 It applies guest-network sysctls, process limits, and stdio ownership before
 entering it. A read-only sysfs mount that the guest network namespace
 prevents is replaced by a non-recursive, read-only bind of the guest's `/sys`.
-The guest's cgroup submount is not included.
+This bind does not include the guest's cgroup mount under `/sys`.
 
 Cgroup operations remain in the agent. User-namespace containers bind device
-nodes from the guest's `/dev`, so requested devices must exist there. Rootfs
-and volume paths must be accessible through the supplied ID mappings. Masked
-and read-only paths and capabilities use the normal container setup. For these
-containers, the agent sets supplementary groups before dropping the process
-UID; an absent group list clears groups inherited from the guest.
+nodes from the guest's `/dev`, so requested devices must exist there. Before
+applying a requested mode, the agent rejects symlinks anywhere in the path
+and checks the node's type, major number, and minor number. Rootfs and volume
+paths must be accessible through the supplied ID mappings. Masked and read-only
+paths and capabilities use the normal container setup. The agent sets
+supplementary groups before dropping the process UID; an absent group list
+clears groups inherited from the guest.
 
 ## Run the agent stand alone
 
