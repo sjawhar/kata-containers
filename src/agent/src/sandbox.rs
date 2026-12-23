@@ -23,7 +23,7 @@ use kata_types::mount::StorageDevice;
 use libc::{pid_t, syscall};
 use nix::fcntl::{self, OFlag};
 use nix::sched::{setns, unshare, CloneFlags};
-use nix::sys::stat::{self, Mode, SFlag};
+use nix::sys::stat::{self, Mode};
 use oci::{Hook, Hooks};
 use oci_spec::runtime as oci;
 use protocols::agent::{OnlineCPUMemRequest, SharedMount};
@@ -668,7 +668,7 @@ impl Sandbox {
 
 fn set_guest_device_mode(dev: &oci::LinuxDevice, mode: u32) -> Result<()> {
     use oci::LinuxDeviceType;
-    use rustix::fs::{openat2, Mode as OpenMode, OFlags, ResolveFlags, CWD};
+    use rustix::fs::{openat2, FileType, Mode as OpenMode, OFlags, ResolveFlags, CWD};
 
     let path = dev.path();
     let expected = || {
@@ -681,9 +681,9 @@ fn set_guest_device_mode(dev: &oci::LinuxDevice, mode: u32) -> Result<()> {
         )
     };
     let kind = match dev.typ() {
-        LinuxDeviceType::B => SFlag::S_IFBLK,
-        LinuxDeviceType::C | LinuxDeviceType::U => SFlag::S_IFCHR,
-        LinuxDeviceType::P => SFlag::S_IFIFO,
+        LinuxDeviceType::B => FileType::BlockDevice,
+        LinuxDeviceType::C | LinuxDeviceType::U => FileType::CharacterDevice,
+        LinuxDeviceType::P => FileType::Fifo,
         LinuxDeviceType::A => return Err(anyhow!("{}; found an invalid device type", expected())),
     };
     let fd = openat2(
@@ -701,7 +701,7 @@ fn set_guest_device_mode(dev: &oci::LinuxDevice, mode: u32) -> Result<()> {
     })?;
     let info =
         stat::fstat(&fd).with_context(|| format!("{}; could not inspect the node", expected()))?;
-    let actual_kind = SFlag::from_bits_truncate(info.st_mode) & SFlag::S_IFMT;
+    let actual_kind = FileType::from_raw_mode(info.st_mode);
     let major = stat::major(info.st_rdev);
     let minor = stat::minor(info.st_rdev);
     if actual_kind != kind
@@ -853,6 +853,7 @@ mod tests {
     #[case::parent_symlink("parent_symlink", false)]
     #[case::regular_file("regular_file", false)]
     #[case::wrong_numbers("wrong_numbers", false)]
+    #[case::wrong_major("wrong_major", false)]
     #[case::wrong_type("wrong_type", false)]
     #[case::right_device("right_device", true)]
     fn guest_device_mode(#[case] fixture: &str, #[case] accepted: bool) {
@@ -865,6 +866,7 @@ mod tests {
         if fixture == "regular_file" {
             File::create(&target).unwrap();
         } else {
+            let major = if fixture == "wrong_major" { 10 } else { 1 };
             let minor = if fixture == "wrong_numbers" { 5 } else { 3 };
             let kind = if fixture == "wrong_type" {
                 nix::sys::stat::SFlag::S_IFBLK
@@ -875,7 +877,7 @@ mod tests {
                 &target,
                 kind,
                 Mode::S_IRUSR | Mode::S_IWUSR,
-                nix::sys::stat::makedev(1, minor),
+                nix::sys::stat::makedev(major, minor),
             )
             .unwrap();
         }
@@ -911,7 +913,23 @@ mod tests {
         if let Err(err) = result {
             let message = format!("{err:#}");
             assert!(message.contains(path.to_str().unwrap()), "{}", message);
-            assert!(message.contains("1:3"), "{}", message);
+            assert!(message.contains("expected c 1:3"), "{}", message);
+            let observed = match fixture {
+                "leaf_symlink" => "found Symlink",
+                "parent_symlink" => {
+                    assert_eq!(
+                        err.downcast_ref::<rustix::io::Errno>(),
+                        Some(&rustix::io::Errno::LOOP)
+                    );
+                    "could not open a node without following symlinks"
+                }
+                "regular_file" => "found RegularFile",
+                "wrong_numbers" => "found CharacterDevice 1:5",
+                "wrong_major" => "found CharacterDevice 10:3",
+                "wrong_type" => "found BlockDevice 1:3",
+                _ => unreachable!(),
+            };
+            assert!(message.contains(observed), "{}", message);
         }
     }
 
